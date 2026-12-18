@@ -1,11 +1,21 @@
--r backend/signals/requirements.txt
+# Runtime packages. Vercel installs this file. Tests and dev tools are in requirements-dev.txt.
+# Same versions as backend/signals/requirements.txt, without the test tools and the Replit package.
+typesafe-sdk==0.7.5
+anthropic>=2.0.0
+httpx>=0.28
+psycopg[binary]==3.3.6
+feedparser>=6.0
+pyyaml>=6.0
+pydantic>=2.10
+pypdf>=6.21
+fastapi>=0.115
+uvicorn>=0.30
+apscheduler>=3.10,<4
 pandas==3.0.6
 numpy==2.5.4
 requests==2.34.2
 statsmodels==0.15.0
-pytest==9.1.1
 scipy==1.18.1
-replit-object-storage==1.0.2
 
 # Security pins for transitive dependencies (also inherited by requirements-dev.txt).
 anyio==4.15.1

@@ -129,38 +129,80 @@ def data_meta(as_of: str | None = None) -> dict[str, Any]:
     """What the UI shows in the 'Trend data' banner. as_of is the viewer's replay month (already checked)."""
     snap = live_mod.folder_meta(current_data_dir())
     scores_as_of = as_of or _read(str(current_data_dir() / FILES["scores"]), (current_data_dir() / FILES["scores"]).stat().st_mtime).get("as_of")
-    mode = "refreshing" if _refresh_state["running"] else "replay" if as_of else "latest"
+    state = refresh_state()
+    mode = "refreshing" if state["running"] else "replay" if as_of else "latest"
     return {"mode": mode, "asOf": scores_as_of, "dataAsOf": scores_as_of, "dataMode": "replay" if as_of else "latest",
-            "fetchedAt": (snap or {}).get("fetched_at") or _refresh_state["fetched_at"],
-            "source": "HN Who is hiring", "error": _refresh_state["error"], "replayMonths": replay_months()}
+            "fetchedAt": (snap or {}).get("fetched_at") or state["fetched_at"],
+            "source": "HN Who is hiring", "error": state["error"], "replayMonths": replay_months()}
 
 
-def refresh_in_background() -> tuple[bool, int]:
-    """Start engine.refresh.refresh in a thread. (False, seconds to wait) when one runs or started under 10 minutes ago.
+REFRESH_JOB = "data_refresh"
 
-    A failure keeps the last good data. The gap is server-wide and in memory (it resets on restart)."""
+
+def _shared_state() -> bool:
+    """With DATABASE_URL the refresh state is a database row, so every server copy (Vercel) sees the same one."""
+    import os
+    return bool(os.environ.get("DATABASE_URL"))
+
+
+def refresh_state() -> dict[str, Any]:
+    """running, error, fetched_at: from the database row when it is shared, else from this process."""
+    if _shared_state():
+        try:
+            from trendsignal.web import accounts_store
+            row = accounts_store.job_state(None, REFRESH_JOB, time.time())
+            return {"running": row["running"], "error": row["error"], "fetched_at": row["fetched_at"]}
+        except Exception:  # noqa: BLE001 - the banner must still load when the database is down
+            pass
+    return {key: _refresh_state[key] for key in ("running", "error", "fetched_at")}
+
+
+def refresh_in_background(start: Callable[[Callable[[], None]], None] | None = None) -> tuple[bool, int]:
+    """Start engine.refresh.refresh. (False, seconds to wait) when one runs or started under 10 minutes ago.
+
+    start runs the job: a new thread by default. On Vercel the app passes FastAPI's BackgroundTasks, so
+    the job runs inside the request and is not frozen with an idle thread. A failure keeps the last good data.
+    The 10-minute gap is a database row with DATABASE_URL (all server copies), else in this process's memory."""
     import threading
-    wait = REFRESH_GAP_SECONDS - (time.monotonic() - (_refresh_state["last_start"] or float("-inf")))
-    if _refresh_state["running"] or wait > 0:
-        return False, max(1, int(wait)) if wait > 0 else REFRESH_GAP_SECONDS
+    shared = _shared_state()
+    if shared:
+        from trendsignal.web import accounts_store
+        now = time.time()
+        if not accounts_store.claim_job(None, REFRESH_JOB, REFRESH_GAP_SECONDS, now):
+            row = accounts_store.job_state(None, REFRESH_JOB, now)
+            wait = REFRESH_GAP_SECONDS - (now - (row["started_at"] or now))
+            return False, max(1, int(wait)) if wait > 0 else REFRESH_GAP_SECONDS
+    else:
+        wait = REFRESH_GAP_SECONDS - (time.monotonic() - (_refresh_state["last_start"] or float("-inf")))
+        if _refresh_state["running"] or wait > 0:
+            return False, max(1, int(wait)) if wait > 0 else REFRESH_GAP_SECONDS
     _refresh_state.update(running=True, error=None, last_start=time.monotonic())
 
     def run() -> None:
+        error, fetched_at = None, None
         try:
             from engine import refresh as refresh_mod
             result = refresh_mod.refresh()
             if not result.get("ok"):
-                _refresh_state["error"] = result.get("error") or "refresh failed"
+                error = result.get("error") or "refresh failed"
                 return
             live_mod.publish(result)
-            _refresh_state["fetched_at"] = result.get("fetched_at")
+            fetched_at = result.get("fetched_at")
             _live.update(checked=float("-inf"), dir=None)  # ask the store again
         except Exception as exc:  # noqa: BLE001 - the last good data stays in use
-            _refresh_state["error"] = f"{type(exc).__name__}: {exc}"
+            error = f"{type(exc).__name__}: {exc}"
         finally:
-            _refresh_state["running"] = False
+            _refresh_state.update(running=False, error=error)
+            if fetched_at:
+                _refresh_state["fetched_at"] = fetched_at
+            if shared:
+                try:
+                    from trendsignal.web import accounts_store
+                    accounts_store.finish_job(None, REFRESH_JOB, time.time(), error, fetched_at)
+                except Exception:  # noqa: BLE001 - a stale row expires after JOB_STALE_SECONDS
+                    pass
 
-    threading.Thread(target=run, daemon=True).start()
+    (start or (lambda job: threading.Thread(target=job, daemon=True).start()))(run)
     return True, 0
 
 

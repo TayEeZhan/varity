@@ -3,7 +3,25 @@
 Read this first in any new chat. Then read `C:\Users\eezha\sdc-hackathon\BRIEF.md` (rules, rubric, deadlines) and `C:\Users\eezha\verity\docs\architecture.md` (every feature, with its status).
 The "Update 29 Oct" section is the newest. The sections after it are the 24 Oct state, kept for history.
 
-## Update 2 Nov 2026 (newest): personal details removed, history rewritten
+## Update 18 Dec 2026 (newest): move to Vercel + Supabase (`tasks/plan-vercel-supabase.md`)
+
+- **Why.** The Replit account is out of credit. Hosting moves to Vercel. Accounts, login and snapshots move to Supabase.
+- **Code (built, not committed or pushed).** Branch `claude/serene-johnson-b33hat`.
+  - `app.py` (Vercel entry) and `vercel.json` (region `sin1`, 300 s limit, daily cron at 22:30 UTC = 06:30 MYT).
+  - `requirements.txt` is now the runtime set (no pytest, no `replit-object-storage`). Tests use `requirements-dev.txt`.
+  - Postgres: one reused connection, `prepare_threshold=None` (Supabase pooler, port 6543), RLS on and no rights for `anon`/`authenticated` on every table. New table `job_state`.
+  - The manual refresh keeps its 10-minute gap and status in `job_state` when `DATABASE_URL` is set; on Vercel it runs as a request background task.
+  - `GET /api/cron/daily` (needs `CRON_SECRET`): keep-alive query, 365-day retention, forecast refresh.
+  - `engine/store.py` `SupabaseStore` (`VERITY_STORE=supabase`, private bucket `verity-snapshots`).
+  - Login: Supabase Auth with Google, server-side PKCE. Replit Auth stays as a fallback. Deleting an account also deletes the Supabase Auth user.
+  - Privacy notice, README, `docs/architecture.md`, `.env.example` and the refresh workflow (now manual only, `vars.APP_URL`) updated.
+- **Tests.** Root: 1360 passed, 3 failed. `backend/signals`: 1 failed, all else passed, also against a real Postgres 16. The 3 failures also fail on the code before this change (date-based CV years, Python 3.13 robots.txt wildcard, a role-labeller source string). New: `backend/signals/tests/test_vercel_supabase.py`, Supabase store tests in `tests/test_store.py`.
+- **Supabase (done by Claude).** Project `varity`, ref `vcltiwolnsxihyzdnnvi`, region ap-southeast-1, org "For Claude Access" (free plan). Tables, RLS, revokes and the private bucket are created (migration `varity_accounts_and_snapshots`). Security advisor: only "RLS enabled, no policy" (intended). The older project in Tokyo was not touched.
+- **Vercel.** Creating the project from this session failed (403 in team "AllIn"). The user creates it in the dashboard.
+- **Not on Vercel.** The 15-minute Signals pipeline (the page shows the snapshot in `frontend/data.js`) and the weekly DOSM check (read-only disk).
+- **User steps.** See the guide in `tasks/plan-vercel-supabase.md`, section "User steps".
+
+## Update 2 Nov 2026: personal details removed, history rewritten
 
 - The team did not win. Phone, emails, university and signature images are gone from every file and every commit on all 45 branches (git-filter-repo, then a force push). Commit emails are now GitHub noreply addresses. Names and GitHub handles stay as credits.
 - The signed copies exist only in the leader's `Downloads\SDC2026_submission`. The repo copies say the signed copy went to the organisers.

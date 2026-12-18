@@ -12,9 +12,12 @@ a refresh result ("snapshot") in a place that all instances share.
 Two backends share one interface (SnapshotStore):
 
 * LocalStore(root): a folder on this machine. Tests and local runs.
+* SupabaseStore(url, key, bucket): a private Supabase Storage bucket, through its
+  REST API (httpx). Used on Vercel: set VERITY_STORE=supabase, SUPABASE_URL and
+  SUPABASE_SECRET_KEY (server side only).
 * ReplitStore(bucket=None): Replit App Storage (Object Storage), through the
-  official `replit-object-storage` package. That package is imported only when a
-  ReplitStore is created, so local runs and tests need no Replit package.
+  official `replit-object-storage` package. Kept for the old Replit setup. That package
+  is imported only when a ReplitStore is created, and it is no longer in requirements.txt.
 
 Layout (the same keys in both backends)
 
@@ -54,8 +57,9 @@ OPTIONAL_FILES = ("ai_context_monthly.csv", "role_demand_monthly.csv", "role_tre
                   "roles.json", "title_counts_monthly.csv", "role_reviews.json", "role_candidates.json",
                   "role_labeller.json")
 STORE_DIR_ENV = "VERITY_STORE_DIR"
-STORE_KIND_ENV = "VERITY_STORE"      # "replit" or "local" forces the choice
-BUCKET_ENV = "VERITY_BUCKET"         # optional bucket id; default is the app's default bucket
+STORE_KIND_ENV = "VERITY_STORE"      # "supabase", "replit" or "local" forces the choice
+BUCKET_ENV = "VERITY_BUCKET"         # optional bucket id; Replit: the app's default bucket, Supabase: DEFAULT_SUPABASE_BUCKET
+DEFAULT_SUPABASE_BUCKET = "verity-snapshots"
 _SNAPSHOT_ID = re.compile(r"^\d{8}T\d{6}Z(-\d+)?$")
 
 
@@ -320,6 +324,83 @@ class ReplitStore(SnapshotStore):
         self._client.delete(key, ignore_not_found=True)
 
 
+class SupabaseStore(SnapshotStore):
+    """A private Supabase Storage bucket through the Storage REST API.
+
+    `key` is the project's secret key (sb_secret_...) or the legacy service_role key. It goes in
+    the apikey and Authorization headers and must never reach the browser. Creating the object
+    lists the bucket once, so a wrong URL, key or bucket fails here, not in the middle of a save.
+    """
+
+    name = "supabase"
+    durable = True
+    PAGE = 1000
+
+    def __init__(self, url: str, key: str, bucket: str = DEFAULT_SUPABASE_BUCKET, client=None):
+        import httpx
+
+        if not url or not key:
+            raise StoreError("SUPABASE_URL and SUPABASE_SECRET_KEY are needed for the Supabase store")
+        self._base = url.rstrip("/") + "/storage/v1"
+        self._bucket = bucket
+        self._http = client or httpx.Client(timeout=30, headers={"apikey": key, "Authorization": f"Bearer {key}"})
+        try:
+            self._list_folder("")  # probe: bucket reachable with this key
+        except Exception as exc:
+            raise StoreError(f"cannot reach the Supabase bucket {bucket!r}: {type(exc).__name__}: {exc}") from exc
+
+    def _object_url(self, key: str) -> str:
+        from urllib.parse import quote
+
+        if not key or key.startswith("/") or ".." in key.split("/"):
+            raise StoreError(f"bad store key: {key!r}")
+        return f"{self._base}/object/{self._bucket}/{quote(key)}"
+
+    def _put(self, key: str, data: bytes) -> None:
+        response = self._http.post(self._object_url(key), content=data,
+                                   headers={"x-upsert": "true", "content-type": "application/octet-stream"})
+        response.raise_for_status()
+
+    def _get(self, key: str) -> bytes | None:
+        response = self._http.get(self._object_url(key))
+        if response.status_code in (400, 404) and "not found" in response.text.lower():
+            return None  # Storage answers a missing object with 400 or 404 and a "not found" message
+        response.raise_for_status()
+        return response.content
+
+    def _list_folder(self, folder: str) -> list[dict]:
+        """Entries directly inside `folder`. A sub-folder is an entry with no id."""
+        entries, offset = [], 0
+        while True:
+            response = self._http.post(f"{self._base}/object/list/{self._bucket}",
+                                       json={"prefix": folder, "limit": self.PAGE, "offset": offset,
+                                             "sortBy": {"column": "name", "order": "asc"}})
+            response.raise_for_status()
+            page = response.json()
+            entries.extend(page)
+            if len(page) < self.PAGE:
+                return entries
+            offset += self.PAGE
+
+    def _list(self, prefix: str) -> list[str]:
+        """Every object key under `prefix` (a folder path such as "snapshots/"), sub-folders included."""
+        keys, folders = [], [prefix.strip("/")]
+        while folders:
+            folder = folders.pop()
+            for entry in self._list_folder(folder):
+                path = f"{folder}/{entry['name']}" if folder else entry["name"]
+                if entry.get("id") is None:
+                    folders.append(path)
+                elif path.startswith(prefix):
+                    keys.append(path)
+        return sorted(keys)
+
+    def _delete(self, key: str) -> None:
+        self._object_url(key)  # validates the key
+        response = self._http.request("DELETE", f"{self._base}/object/{self._bucket}", json={"prefixes": [key]})
+        response.raise_for_status()
+
+
 # --------------------------------------------------------------------------------------
 # Choosing a backend
 # --------------------------------------------------------------------------------------
@@ -336,14 +417,27 @@ def local_store_dir() -> Path:
     return Path(os.environ.get(STORE_DIR_ENV) or Path(tempfile.gettempdir()) / "verity_store")
 
 
+def supabase_wanted() -> bool:
+    return os.environ.get(STORE_KIND_ENV, "").strip().lower() == "supabase"
+
+
 def get_store(strict: bool = False) -> SnapshotStore:
-    """ReplitStore on Replit, else LocalStore(VERITY_STORE_DIR or <tempdir>/verity_store).
+    """SupabaseStore with VERITY_STORE=supabase, ReplitStore on Replit, else LocalStore(VERITY_STORE_DIR or <tempdir>/verity_store).
 
     If Replit is detected but the bucket cannot be used (package missing, no bucket
     attached), a LocalStore is returned and a warning is logged. With strict=True a
     StoreError is raised instead: the scheduled job uses this, because a "successful"
-    save to a disk that is thrown away would hide the problem.
+    save to a disk that is thrown away would hide the problem. The same fallback applies to Supabase.
     """
+    if supabase_wanted():
+        try:
+            return SupabaseStore(os.environ.get("SUPABASE_URL", ""), os.environ.get("SUPABASE_SECRET_KEY", ""),
+                                 os.environ.get(BUCKET_ENV) or DEFAULT_SUPABASE_BUCKET)
+        except Exception as exc:  # noqa: BLE001 - any setup problem means "no bucket"
+            if strict:
+                raise StoreError(f"Supabase Storage is not usable: {exc}") from exc
+            log.warning("Supabase Storage is not usable (%s); using a local folder", exc)
+            return LocalStore(local_store_dir())
     if on_replit():
         try:
             return ReplitStore(os.environ.get(BUCKET_ENV) or None)

@@ -313,3 +313,101 @@ def test_publish_saves_a_good_refresh_and_never_raises(local, data_folder):
     assert live.publish({"ok": False, "error": "x"}, store=local) is None
     assert live.publish({**result, "scores_updated": False}, store=local) is None
     assert live.publish({**result, "data_dir": "/no/such/folder"}, store=local).startswith("Not saved")
+
+
+# --------------------------------------------------------------------------------------
+# SupabaseStore against a fake Supabase Storage API (httpx.MockTransport, no network)
+# --------------------------------------------------------------------------------------
+
+class FakeSupabaseStorage:
+    """The four Storage REST calls the store uses, with Supabase's folder-style listing."""
+
+    def __init__(self, key="sb_secret_test", bucket="verity-snapshots"):
+        self.key, self.bucket, self.objects, self.fail_puts = key, bucket, {}, False
+
+    def handler(self, request):
+        import httpx
+        if request.headers.get("apikey") != self.key or request.headers.get("authorization") != f"Bearer {self.key}":
+            return httpx.Response(401, json={"message": "Invalid key"})
+        path = request.url.path
+        obj = f"/storage/v1/object/{self.bucket}/"
+        if request.method == "POST" and path == f"/storage/v1/object/list/{self.bucket}":
+            body = json.loads(request.content)
+            folder = body["prefix"].strip("/")
+            start = f"{folder}/" if folder else ""
+            names = {}
+            for key in self.objects:
+                if key.startswith(start):
+                    rest = key[len(start):]
+                    head, _, tail = rest.partition("/")
+                    names[head] = None if tail else "file-id"
+            page = [{"name": n, "id": names[n]} for n in sorted(names)]
+            return httpx.Response(200, json=page[body["offset"]:body["offset"] + body["limit"]])
+        if request.method == "POST" and path.startswith(obj):
+            if self.fail_puts:
+                return httpx.Response(500, json={"message": "boom"})
+            assert request.headers["x-upsert"] == "true"
+            self.objects[path[len(obj):]] = request.content
+            return httpx.Response(200, json={"Key": path})
+        if request.method == "GET" and path.startswith(obj):
+            data = self.objects.get(path[len(obj):])
+            return httpx.Response(200, content=data) if data is not None else \
+                httpx.Response(400, json={"statusCode": "404", "error": "not_found", "message": "Object not found"})
+        if request.method == "DELETE" and path == f"/storage/v1/object/{self.bucket}":
+            for key in json.loads(request.content)["prefixes"]:
+                self.objects.pop(key, None)
+            return httpx.Response(200, json=[])
+        return httpx.Response(404, json={"message": "no route"})
+
+
+@pytest.fixture
+def supabase_store():
+    import httpx
+    fake = FakeSupabaseStorage()
+    client = httpx.Client(transport=httpx.MockTransport(fake.handler),
+                          headers={"apikey": fake.key, "Authorization": f"Bearer {fake.key}"})
+    return store.SupabaseStore("https://abc.supabase.co", fake.key, client=client), fake
+
+
+def test_supabase_store_round_trip_and_retention(supabase_store, data_folder, tmp_path):
+    s, fake = supabase_store
+    first = s.save_snapshot(data_folder, {"source": "test"})
+    assert "latest.json" in fake.objects and f"snapshots/{first}/meta.json" in fake.objects
+    meta = s.load_latest(tmp_path / "out")
+    assert meta["snapshot_id"] == first
+    assert (tmp_path / "out" / "skill_scores.json").read_bytes() == (data_folder / "skill_scores.json").read_bytes()
+    for _ in range(store.KEEP_SNAPSHOTS + 2):
+        s.save_snapshot(data_folder)
+    assert len(s.snapshot_ids()) == store.KEEP_SNAPSHOTS and first not in s.snapshot_ids()
+
+
+def test_supabase_store_missing_object_is_none_and_failed_upload_keeps_latest(supabase_store, data_folder):
+    s, fake = supabase_store
+    assert s.latest_meta() is None
+    good = s.save_snapshot(data_folder)
+    fake.fail_puts = True
+    with pytest.raises(Exception):
+        s.save_snapshot(data_folder)
+    assert s.latest_meta()["snapshot_id"] == good
+
+
+def test_supabase_store_rejects_keys_that_escape_the_bucket(supabase_store):
+    s, _ = supabase_store
+    for bad in ("../x", "/abs", ""):
+        with pytest.raises(StoreError):
+            s._object_url(bad)
+
+
+def test_get_store_picks_supabase_and_falls_back_without_settings(monkeypatch):
+    monkeypatch.setenv("VERITY_STORE", "supabase")
+    monkeypatch.delenv("SUPABASE_URL", raising=False)
+    monkeypatch.delenv("SUPABASE_SECRET_KEY", raising=False)
+    assert isinstance(get_store(), LocalStore)
+    with pytest.raises(StoreError):
+        get_store(strict=True)
+    calls = []
+    monkeypatch.setenv("SUPABASE_URL", "https://abc.supabase.co")
+    monkeypatch.setenv("SUPABASE_SECRET_KEY", "sb_secret_test")
+    monkeypatch.setattr(store.SupabaseStore, "__init__", lambda self, url, key, bucket: calls.append((url, key, bucket)))
+    assert isinstance(get_store(), store.SupabaseStore)
+    assert calls == [("https://abc.supabase.co", "sb_secret_test", store.DEFAULT_SUPABASE_BUCKET)]

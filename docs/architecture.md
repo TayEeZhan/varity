@@ -68,10 +68,10 @@ flowchart LR
         D2["ai_news_weekly.csv<br/>[PLANNED]"]
     end
 
-    subgraph REPLIT["Replit"]
-        APP["Varity: FastAPI + static frontend, Replit Autoscale<br/>[IN APP; live 24 Oct 2026]"]
-        ST["App Storage snapshots<br/>[BUILT, setup pending, app does not read]"]
-        JOB["Scheduled job, daily 09:00 MYT<br/>[BUILT, setup pending]"]
+    subgraph REPLIT["Vercel + Supabase (Replit until Dec 2026)"]
+        APP["Varity: FastAPI + static frontend, one Vercel function (app.py)<br/>[BUILT; deploy pending]"]
+        ST["Supabase Storage snapshots<br/>[BUILT; setup pending]"]
+        JOB["Vercel Cron /api/cron/daily, 06:30 MYT<br/>[BUILT; setup pending]"]
     end
 
     subgraph AIL["Sheng Kuan's AI-advancement layer, same server"]
@@ -283,7 +283,9 @@ flowchart LR
 - **Dependency.** `scikit-learn` sits in `requirements-dev.txt`, not on Replit.
 - **Status.** [BUILT] as evidence. Not used in production.
 
-### 3.13 Scheduled refresh and store [BUILT, Replit setup pending]
+### 3.13 Scheduled refresh and store [BUILT; Vercel + Supabase setup pending]
+
+On Vercel (Dec 2026): Vercel Cron calls `GET /api/cron/daily` (`run_daily_jobs` in `trendsignal/web/app.py`, needs `CRON_SECRET`). It runs a keep-alive query, the 365-day retention and `engine.scheduled.run`. The store is `SupabaseStore` (`VERITY_STORE=supabase`, private bucket `verity-snapshots`). The manual refresh keeps its state in the `job_state` table, so every server copy sees it. The 15-minute Signals pipeline and the weekly DOSM check do not run on Vercel (no long-running process, read-only disk). The text below describes the Replit design.
 
 ```mermaid
 flowchart LR
@@ -296,10 +298,10 @@ flowchart LR
 - **What it does.** Re-downloads the newest HN thread each day, rebuilds the scores, and saves the result in App Storage.
 - **Inputs.** The public HN API. No secret is needed.
 - **Outputs.** Snapshots under `snapshots/<UTC time>/` in the bucket (`skill_scores.json`, `demand_monthly.csv`, `hn_threads.csv`, `ai_context_monthly.csv`, `meta.json`). `latest.json` points to the newest and is written last. The newest 14 snapshots are kept.
-- **Key functions.** `engine/scheduled.py`: `run`. `engine/store.py`: `LocalStore`, `ReplitStore`, `get_store`. `engine/live.py`: `start_dir`, `publish`, `banner`. `engine/live.py` is unused by the Varity app.
+- **Key functions.** `engine/scheduled.py`: `run`. `engine/store.py`: `LocalStore`, `SupabaseStore`, `ReplitStore`, `get_store`. `engine/live.py`: `start_dir`, `publish`, `banner`. `engine/live.py` is unused by the Varity app.
 - **Why built this way.** On Replit a redeploy replaces the disk. A failed run never changes `latest.json`, so a reader keeps the last good data.
 - **Limit.** The Varity app reads `data/` files. The in-server scheduler (`--scheduler`) runs `forecast_refresh` daily at 06:30 and `retention` at 06:45 (server time zone setting). The app does not read the stored snapshots.
-- **How tested.** `tests/test_store.py`, `tests/test_scheduled.py`, `tests/test_refresh.py`.
+- **How tested.** `tests/test_store.py` (with a fake Supabase Storage API), `tests/test_scheduled.py`, `tests/test_refresh.py`, `backend/signals/tests/test_vercel_supabase.py` (cron route, job state).
 - **Status.** [BUILT]. The Replit UI steps (create the bucket, create the Scheduled deployment) are not done yet (docs/replit-schedule.md).
 
 ### 3.14 SDG sector links [IN APP: role and skill tags, goal picker and re-rank]
@@ -415,8 +417,9 @@ flowchart LR
 - **Why built this way.** The LLM never produces a score, a rank outside the 2-place limit, a number or a date (section 1, principle 2).
 - **Status.** [IN APP]. Live, published 24 Oct 2026.
 
-### 3.20 Optional accounts [IN APP; not yet tested on the live Replit app]
+### 3.20 Optional accounts [IN APP; Supabase Auth built, not yet tested live]
 
+- **Supabase (Dec 2026).** With `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY` and `SESSION_SECRET`, sign-in is Google through Supabase Auth. `/api/login` sends the browser to `/auth/v1/authorize?provider=google` with a PKCE challenge; `/api/callback` trades the code and verifier at `/auth/v1/token?grant_type=pkce`. Our signed cookie stays the session; Supabase tokens are used once and dropped. The `sub` is the Supabase user id. `DELETE /api/me` and the retention job also delete the Supabase Auth user (needs `SUPABASE_SECRET_KEY`). On Postgres, every table has RLS on with no policies and no rights for `anon` and `authenticated`, so Supabase's Data API cannot read them. Tested in `backend/signals/tests/test_vercel_supabase.py`. The Replit text below is the older path; it is used only when Supabase is not set.
 - **What it does.** A user can click "Sign in" and use Replit Auth. Signing in is optional: the whole app works without it ("Try an example", or the browser token `X-Profile-Token`). A signed-in user keeps the profile across devices and restarts.
 - **Sign-in flow.** OpenID Connect with PKCE (S256). The client id is the Repl's `REPL_ID` and the issuer is `https://replit.com/oidc`. Routes in `backend/signals/trendsignal/web/auth_api.py`: `/api/login/prepare`, `/api/login`, `/api/callback`, `/api/me`, `/api/logout`. Login is on only when `REPL_ID` and `SESSION_SECRET` are set.
 - **Session.** A signed HttpOnly cookie (HMAC-SHA256 with `SESSION_SECRET`), 30 days, SameSite=Lax. Sign out also ends the Replit session.

@@ -1,12 +1,12 @@
-# Daily data refresh for the published app (Replit Autoscale has no scheduler of its own).
-# It asks the app to fetch the newest HN "Who is hiring?" posts. The app labels them (KrackedDevs),
-# rebuilds the forecast and saves the snapshot to App Storage. Job forecast and Departures read it.
-# Polling the status keeps requests coming, so the instance stays awake until the refresh ends.
-name: Daily data refresh
+# Manual data refresh for the published app. The daily refresh is a Vercel Cron job now
+# (vercel.json -> /api/cron/daily), so this workflow has no schedule. Run it from the Actions tab
+# when you want new data at once. It asks the app to fetch the newest HN "Who is hiring?" posts;
+# the app rebuilds the forecast and saves the snapshot to Supabase Storage.
+# Set the repository variable APP_URL (Settings -> Secrets and variables -> Actions -> Variables),
+# for example https://varity.vercel.app
+name: Manual data refresh
 
 on:
-  schedule:
-    - cron: "0 1 * * *"  # 09:00 Malaysia time
   workflow_dispatch: {}
 
 permissions: {}
@@ -16,10 +16,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
-      APP: https://verity--eezhan0805.replit.app
+      APP: ${{ vars.APP_URL }}
     steps:
       - name: Wake the app
         run: |
+          [ -n "$APP" ] || { echo "Set the repository variable APP_URL first"; exit 1; }
           for i in 1 2 3 4 5; do
             curl -fsS -o /dev/null --max-time 60 "$APP/api/data/status" && exit 0
             sleep 20

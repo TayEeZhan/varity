@@ -1,8 +1,12 @@
-"""Optional accounts with Replit Auth (OpenID Connect, authorization code + PKCE, public client).
+"""Optional accounts: Supabase Auth (Google) or Replit Auth. Both use the authorization code flow with PKCE.
 
-Login is on only when REPL_ID and SESSION_SECRET are set. The session is a signed cookie (HMAC-SHA256);
-tokens from Replit are used once in the callback and never stored or logged. owner_of() is the one place
-that turns a request into the key a profile is stored under.
+Login is on when SESSION_SECRET is set together with one provider:
+- Supabase: SUPABASE_URL and SUPABASE_PUBLISHABLE_KEY. The browser goes to Supabase's /authorize with
+  provider=google; the callback trades the code and our PKCE verifier at /token?grant_type=pkce.
+- Replit (the old host): REPL_ID, OpenID Connect against replit.com/oidc.
+Supabase wins when both are set. The session is our own signed cookie (HMAC-SHA256); tokens from the
+provider are used once in the callback and never stored or logged. owner_of() is the one place that turns
+a request into the key a profile is stored under.
 """
 
 from __future__ import annotations
@@ -42,8 +46,21 @@ _discovery_cache: dict = {}
 _discovery_lock = threading.Lock()
 
 
+def provider() -> str | None:
+    """"supabase", "replit" or None (accounts off)."""
+    if not os.environ.get("SESSION_SECRET"):
+        return None
+    if os.environ.get("SUPABASE_URL") and os.environ.get("SUPABASE_PUBLISHABLE_KEY"):
+        return "supabase"
+    return "replit" if os.environ.get("REPL_ID") else None
+
+
 def enabled() -> bool:
-    return bool(os.environ.get("REPL_ID") and os.environ.get("SESSION_SECRET"))
+    return provider() is not None
+
+
+def _supabase_url() -> str:
+    return os.environ["SUPABASE_URL"].rstrip("/")
 
 
 def _issuer() -> str:
@@ -116,6 +133,29 @@ def fetch_userinfo(userinfo_endpoint: str, access_token: str) -> dict:
     return httpx.get(userinfo_endpoint, headers=headers, timeout=10).raise_for_status().json()
 
 
+# ---- Supabase side (one network call; tests replace it)
+
+def supabase_exchange(code: str, verifier: str) -> dict:
+    """Trade the auth code and our PKCE verifier for a session. Returns Supabase's JSON (access_token, user, ...)."""
+    key = os.environ["SUPABASE_PUBLISHABLE_KEY"]
+    response = httpx.post(_supabase_url() + "/auth/v1/token", params={"grant_type": "pkce"},
+                          json={"auth_code": code, "code_verifier": verifier},
+                          headers={"apikey": key, "Authorization": f"Bearer {key}"}, timeout=10)
+    return response.raise_for_status().json()
+
+
+def supabase_user(session: dict) -> tuple[str, str | None, str | None, str | None]:
+    """(sub, email, name, image) from the session's user object. Raises ValueError when there is no user id."""
+    user = session.get("user") if isinstance(session, dict) else None
+    sub = str((user or {}).get("id") or "")
+    if not sub:
+        raise ValueError("no user id in the Supabase session")
+    meta = user.get("user_metadata") or {}
+    name = meta.get("full_name") or meta.get("name")
+    image = meta.get("avatar_url") or meta.get("picture")
+    return sub, user.get("email"), name, image
+
+
 # ---- request helpers
 
 def base_url(request: Request) -> str | None:
@@ -161,6 +201,20 @@ def _check_id_token(id_token: str, issuer: str, client_id: str, nonce: str) -> s
     return claims.get("sub")
 
 
+def _signed_in(request: Request, settings: Settings, flow: dict, sub: str, email: str | None, name: str | None,
+               image: str | None) -> RedirectResponse:
+    """Save the user, carry over the anonymous profile, set the session cookie and go back to the app."""
+    store.upsert_user(settings, sub, email, name, image, ledger.now_iso())
+    link = unsign(request.cookies.get(LINK_COOKIE))
+    if link and isinstance(link.get("owner"), str):
+        store.move_profile(settings, link["owner"], "u:" + sub)
+    response = RedirectResponse(safe_return(flow.get("r")), status_code=302)
+    _cookie(response, request, SESSION_COOKIE, sign({"sub": sub, "iat": int(time.time())}, SESSION_TTL_S), SESSION_TTL_S)
+    response.delete_cookie(OIDC_COOKIE, path="/api")
+    response.delete_cookie(LINK_COOKIE, path="/api")
+    return response
+
+
 def add_auth_routes(app: FastAPI, settings: Settings) -> None:
     limiter = RateLimiter(LIMIT_PER_MINUTE)
 
@@ -170,7 +224,7 @@ def add_auth_routes(app: FastAPI, settings: Settings) -> None:
         return not limiter.allow(client_ip(request))
 
     def off():
-        return envelope(error="accounts are not enabled on this server (needs REPL_ID and SESSION_SECRET)", status=404,
+        return envelope(error="accounts are not enabled on this server (needs SESSION_SECRET and Supabase or Replit settings)", status=404,
                         meta={"code": "LOGIN_DISABLED"})
 
     @app.post("/api/login/prepare")
@@ -195,6 +249,17 @@ def add_auth_routes(app: FastAPI, settings: Settings) -> None:
         base = base_url(request)
         if base is None:
             return envelope(error="unknown host", status=400)
+        if provider() == "supabase":
+            # No state parameter: the code is bound to our PKCE challenge, and only this browser's signed
+            # cookie holds the verifier, so a code from another flow cannot be traded here.
+            verifier = secrets.token_urlsafe(48)
+            query = urlencode({"provider": "google", "redirect_to": base + "/api/callback",
+                               "code_challenge": _b64(hashlib.sha256(verifier.encode()).digest()),
+                               "code_challenge_method": "s256"})
+            response = RedirectResponse(f"{_supabase_url()}/auth/v1/authorize?{query}", status_code=302)
+            flow = {"p": "supabase", "v": verifier, "r": safe_return(returnTo)}
+            _cookie(response, request, OIDC_COOKIE, sign(flow, FLOW_TTL_S), FLOW_TTL_S, "/api")
+            return response
         try:
             endpoint = discovery()["authorization_endpoint"]
         except (httpx.HTTPError, KeyError, ValueError):
@@ -216,6 +281,15 @@ def add_auth_routes(app: FastAPI, settings: Settings) -> None:
             return _failed()
         flow = unsign(request.cookies.get(OIDC_COOKIE))
         base = base_url(request)
+        if provider() == "supabase":
+            if not (flow and code and base and flow.get("p") == "supabase" and isinstance(flow.get("v"), str)):
+                return _failed()
+            try:
+                sub, email, name, image = supabase_user(supabase_exchange(code, flow["v"]))
+                return _signed_in(request, settings, flow, sub, email, name, image)
+            except Exception as exc:  # any failure sends the user back; log the type only (no tokens, codes or cookies)
+                log.warning("login failed: %s", type(exc).__name__)
+                return _failed()
         if not (flow and code and state and base) or not hmac.compare_digest(state, str(flow.get("s", ""))):
             return _failed()
         try:
@@ -232,18 +306,10 @@ def add_auth_routes(app: FastAPI, settings: Settings) -> None:
             if not sub or (id_sub and str(id_sub) != sub):
                 raise ValueError("missing or mismatched sub")
             name = " ".join(p for p in (info.get("first_name"), info.get("last_name")) if p) or info.get("username")
-            store.upsert_user(settings, sub, info.get("email"), name, info.get("profile_image_url"), ledger.now_iso())
-            link = unsign(request.cookies.get(LINK_COOKIE))
-            if link and isinstance(link.get("owner"), str):
-                store.move_profile(settings, link["owner"], "u:" + sub)
+            return _signed_in(request, settings, flow, sub, info.get("email"), name, info.get("profile_image_url"))
         except Exception as exc:  # any failure sends the user back; log the type only (no tokens, codes or cookies)
             log.warning("login failed: %s", type(exc).__name__)
             return _failed()
-        response = RedirectResponse(safe_return(flow.get("r")), status_code=302)
-        _cookie(response, request, SESSION_COOKIE, sign({"sub": sub, "iat": int(time.time())}, SESSION_TTL_S), SESSION_TTL_S)
-        response.delete_cookie(OIDC_COOKIE, path="/api")
-        response.delete_cookie(LINK_COOKIE, path="/api")
-        return response
 
     @app.get("/api/me")
     def api_me(request: Request, x_profile_token: str | None = Header(default=None)):
@@ -270,7 +336,7 @@ def add_auth_routes(app: FastAPI, settings: Settings) -> None:
     def api_logout(request: Request):
         target = "/"
         base = base_url(request)
-        if enabled() and base:
+        if provider() == "replit" and base:  # Supabase: our cookie is the only session we keep, so clearing it is enough
             try:
                 query = urlencode({"client_id": os.environ["REPL_ID"], "post_logout_redirect_uri": base + "/"})
                 target = f"{discovery()['end_session_endpoint']}?{query}"

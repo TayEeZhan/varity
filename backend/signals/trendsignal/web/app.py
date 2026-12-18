@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import hmac
 import json
+import logging
+import os
 import threading
 import time
 from collections import defaultdict, deque
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from datetime import datetime
 from http import HTTPStatus
@@ -27,6 +30,8 @@ from trendsignal.jobs import AppContext, load_context, run_pipeline_if_idle
 from trendsignal.output import latest_run_id, ranking_rows
 from trendsignal.queries import last_run, skill_momentum, source_health
 from trendsignal.timeutil import parse_iso
+
+log = logging.getLogger("trendsignal.web")
 
 BODY_PARTS = {"body", "query", "path", "header", "cookie"}  # leading entries of a pydantic error "loc"
 TIER_LABELS = {"must_know": "Must-know", "worth_a_look": "Worth a look", "emerging": "Emerging", "minor": "Minor"}
@@ -103,6 +108,35 @@ def signals_payload(ctx: AppContext) -> dict:
     skills = [{"skill": s["skill"], "weekly": s["weekly_counts"][::-1], "avgBefore": s["weekly_average_before"],
                "momentum": s["momentum"]} for s in skill_momentum(ctx.settings, ctx.watchlist)]
     return {"run": run, "stories": stories, "skills": skills}
+
+
+def run_daily_jobs(ctx: AppContext, refresh: Callable[[], dict] | None = None) -> dict:
+    """The daily jobs of /api/cron/daily. Each job reports ok or its error type; one failure does not stop the next."""
+    from trendsignal.web import accounts_store
+
+    report: dict[str, dict] = {}
+
+    def step(name: str, job: Callable[[], object]) -> None:
+        try:
+            report[name] = {"ok": True, "result": job()}
+        except Exception as exc:  # noqa: BLE001 - the report says which job failed; the log has the type only
+            log.warning("daily job %s failed: %s", name, type(exc).__name__)
+            report[name] = {"ok": False, "error": type(exc).__name__}
+
+    if accounts_store.database_url():
+        step("keepalive", lambda: accounts_store._run(ctx.settings, "SELECT 1", fetch=True)[0])
+    step("retention", lambda: accounts_store.delete_stale_users(ctx.settings))
+
+    def forecast() -> dict:
+        from engine import scheduled
+
+        summary = (refresh or scheduled.run)()
+        if not summary.get("ok"):
+            raise RuntimeError(summary.get("error") or "refresh failed")
+        return {k: summary.get(k) for k in ("snapshot_id", "store", "month", "posts_after", "duration_s")}
+
+    step("forecast_refresh", forecast)
+    return report
 
 
 def create_app(ctx: AppContext | None = None) -> FastAPI:
@@ -206,13 +240,28 @@ def create_app(ctx: AppContext | None = None) -> FastAPI:
         return envelope(service.data_meta(asOf))
 
     @app.post("/api/data/refresh", status_code=202)
-    def api_data_refresh():
-        """Fetch the newest HN thread now and rebuild the data in a background thread. One start per 10 minutes, server-wide."""
-        started, wait = service.refresh_in_background()
+    def api_data_refresh(background: BackgroundTasks):
+        """Fetch the newest HN thread now and rebuild the data in the background. One start per 10 minutes, server-wide.
+
+        On Vercel the job is a request background task (an idle thread would be frozen); elsewhere a thread."""
+        started, wait = service.refresh_in_background(background.add_task if os.environ.get("VERCEL") else None)
         if not started:
             return JSONResponse({"success": False, "data": {"retryAfter": wait}, "error": "Data was fetched a moment ago. Try again later.",
                                  "meta": {"code": "RATE_LIMITED", "retryAfter": wait}}, status_code=429, headers={"Retry-After": str(wait)})
         return envelope({**service.data_meta(), "started": True}, status=202)
+
+    @app.get("/api/cron/daily")
+    def api_cron_daily(authorization: str | None = Header(default=None)):
+        """Vercel Cron, once a day (vercel.json). Vercel sends "Authorization: Bearer $CRON_SECRET".
+
+        It does the jobs the in-process scheduler does elsewhere: a database query (keeps a free Supabase
+        project from pausing), the 365-day account retention, and the forecast refresh into the shared store."""
+        secret = os.environ.get("CRON_SECRET", "")
+        if not secret:
+            raise HTTPException(status_code=404, detail="Not found.")
+        if not authorization or not hmac.compare_digest(authorization.encode("utf-8"), f"Bearer {secret}".encode("utf-8")):
+            raise HTTPException(status_code=401, detail="Not allowed.")
+        return envelope(run_daily_jobs(ctx))
 
     from trendsignal.web.cv_api import add_cv_routes  # imported here: cv_api uses envelope and RateLimiter from this module
     add_cv_routes(app, ctx.settings)

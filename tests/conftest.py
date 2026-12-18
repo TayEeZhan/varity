@@ -17,7 +17,7 @@ def isolated_store(tmp_path, monkeypatch):
     """
     monkeypatch.setenv("VERITY_STORE_DIR", str(tmp_path / "store"))
     monkeypatch.setenv("VERITY_LIVE_DIR", str(tmp_path / "live"))
-    for name in ("REPL_ID", "REPLIT_DEPLOYMENT", "VERITY_STORE", "VERITY_BUCKET"):
+    for name in ("REPL_ID", "REPLIT_DEPLOYMENT", "VERITY_STORE", "VERITY_BUCKET", "SUPABASE_URL", "SUPABASE_SECRET_KEY"):
         monkeypatch.delenv(name, raising=False)
     yield
 
