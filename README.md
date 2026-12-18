@@ -25,7 +25,7 @@
 | Resource          | Link |
 | ----------------- | ---- |
 | GitHub Repository | https://github.com/TayEeZhan/varity |
-| Live Demo         | https://verity--eezhan0805.replit.app/#/ |
+| Live Demo         | Moving from Replit to Vercel (Dec 2026). The old Replit link is offline. |
 | RunPod Endpoint   | Not used (no GPU workload) |
 | Slide Deck        | https://claude.ai/artifact/S2wLJMTcXwLLqC78ESTqTM |
 | Demo Video        | https://youtu.be/EIXXsKRXtlU |
@@ -56,9 +56,9 @@ Varity forecasts each skill's share of job posts from 48,508 Hacker News hiring 
 | ------------- | ---------- |
 | Frontend      | HTML, CSS, JavaScript (no build step) |
 | Backend       | Python 3.12, FastAPI, uvicorn |
-| Database      | Replit PostgreSQL (SQLite fallback) |
+| Database      | Supabase PostgreSQL (SQLite fallback) |
 | AI / Compute  | Claude Haiku 5.5 (Anthropic API); DeepSeek V4 Flash and GPT-5.4 mini (KrackedDevs gateway); pandas and SciPy statistics on CPU |
-| Hosting / Dev | Replit |
+| Hosting / Dev | Vercel (until Dec 2026: Replit) |
 
 ---
 
@@ -87,10 +87,10 @@ Varity forecasts each skill's share of job posts from 48,508 Hacker News hiring 
 ### Architecture
 
 ```
-User ──► Replit (FastAPI + web app) ──► Anthropic API (Claude Haiku 5.5, CV intake)
+User ──► Vercel (FastAPI + web app) ──► Anthropic API (Claude Haiku 5.5, CV intake)
                 │
                 ├──► Engine + committed data (forecasts, roles, pathway)
-                ├──► Replit PostgreSQL / Replit Auth (optional accounts)
+                ├──► Supabase PostgreSQL / Supabase Auth, Google (optional accounts)
                 └──► Response returned to user
 ```
 
@@ -100,11 +100,13 @@ More detail: [docs/architecture.md](docs/architecture.md).
 
 ## How to Run
 
-### Option 1 — Run on Replit (Recommended)
+### Option 1 — Deploy on Vercel with Supabase (Recommended)
 
-1. Import this repository via **Create Repl → Import from GitHub**.
-2. Open the **Secrets** tab (🔒) and add the variables listed in `.env.example` (all optional; without `ANTHROPIC_API_KEY` a keyword pass replaces the LLM).
-3. Click **Run**. Replit uses the `.replit` file to start `cd backend/signals && python -m trendsignal serve --host 0.0.0.0 --port 8080 --scheduler`.
+1. Import this repository in Vercel (**Add New → Project**). Vercel reads `vercel.json` and runs the FastAPI app in `app.py`.
+2. In **Settings → Environment Variables**, add the variables listed in `.env.example`. Without them the app still runs, with sign-in and shared snapshots off.
+3. The daily jobs run as a Vercel Cron job (`/api/cron/daily`). The full setup, with the Supabase steps, is in [`tasks/plan-vercel-supabase.md`](tasks/plan-vercel-supabase.md).
+
+The old Replit setup (`.replit`) still works: `cd backend/signals && python -m trendsignal serve --host 0.0.0.0 --port 8080 --scheduler`.
 
 ### Option 2 — Run Locally
 
@@ -117,8 +119,8 @@ cd varity
 python -m venv venv
 source venv/bin/activate        # Windows: venv\Scripts\activate
 
-# 3. Install dependencies
-pip install -r requirements.txt
+# 3. Install dependencies (requirements.txt is the runtime set; the dev file adds the test tools)
+pip install -r requirements-dev.txt
 
 # 4. Configure environment variables
 cp .env.example .env            # then fill in your values (optional)
@@ -151,7 +153,9 @@ python -m pytest
 
 ## Daily data refresh
 
-Replit allows one deployment type per app, so the daily job runs on GitHub Actions (`.github/workflows/daily-refresh.yml`, 09:00 MYT). It wakes the app and calls `POST /api/data/refresh`: the app fetches the newest Hacker News hiring posts, labels them (KrackedDevs), rebuilds the forecast and saves a snapshot to Replit App Storage. A failed run keeps the last good snapshot. Run it by hand from the Actions tab ("Run workflow").
+A Vercel Cron job calls `GET /api/cron/daily` once a day (06:30 MYT). It runs one database query (this keeps a free Supabase project from pausing), deletes accounts with no sign-in for 12 months, and runs the forecast refresh: the app fetches the newest Hacker News hiring posts, rebuilds the forecast and saves a snapshot to Supabase Storage. A failed run keeps the last good snapshot. For a refresh at once, run `.github/workflows/daily-refresh.yml` by hand from the Actions tab (it needs the repository variable `APP_URL`).
+
+Until December 2026 the app ran on Replit, and the job ran on GitHub Actions with Replit App Storage.
 
 ## How We Use RunPod *(Required)*
 
@@ -196,12 +200,13 @@ A landing page (Home, How Varity works) leads to sign-in and a "Start with your 
 
 ### Sign-in
 
-On the live app, press "Sign in" or "Get started" to use Replit Auth (OpenID Connect); app screens need an account. On a local copy without Replit, login is off and the whole app works without it. A signed-in user keeps the skill ledger, target role and pathway ticks in an account. We store the Replit user id, email, display name and profile image URL, never the raw CV text or tokens. `DELETE /api/me` deletes the account and the profile. Google sign-in is not built (Replit's page offers Google).
+On the live app, press "Sign in" or "Get started" to sign in with Google through Supabase Auth; app screens need an account. On a local copy without the Supabase settings, login is off and the whole app works without it. A signed-in user keeps the skill ledger, target role and pathway ticks in an account. We store the Supabase user id, email, display name and profile image URL, never tokens. `DELETE /api/me` deletes the account, the profile and the Supabase Auth user. The old Replit Auth path still works when `REPL_ID` is set and Supabase is not.
 
 Environment variables:
 
-- `SESSION_SECRET`: signs the 30-day session cookie. Sign-in is on only when this and `REPL_ID` (set by Replit) exist.
-- `DATABASE_URL`: Replit PostgreSQL for accounts and profiles. With no value, the server uses SQLite.
+- `SESSION_SECRET`: signs the 30-day session cookie. Sign-in is on only when this and `SUPABASE_URL` + `SUPABASE_PUBLISHABLE_KEY` (or the old `REPL_ID`) exist.
+- `DATABASE_URL`: Supabase PostgreSQL (transaction pooler, port 6543) for accounts and profiles. With no value, the server uses SQLite.
+- `SUPABASE_SECRET_KEY`: server side only. Used for the snapshot bucket (`VERITY_STORE=supabase`) and to delete Supabase Auth users.
 
 ### Data and AI disclosure
 

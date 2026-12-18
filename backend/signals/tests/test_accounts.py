@@ -24,7 +24,7 @@ USER = {"sub": "42", "username": "ada", "first_name": "Ada", "last_name": "L", "
 def on(monkeypatch):
     monkeypatch.setenv("REPL_ID", "repl-123")
     monkeypatch.setenv("SESSION_SECRET", "x" * 40)
-    for name in ("DATABASE_URL", "PUBLIC_BASE_URL", "REPLIT_DOMAINS"):
+    for name in ("DATABASE_URL", "PUBLIC_BASE_URL", "REPLIT_DOMAINS", "SUPABASE_URL", "SUPABASE_PUBLISHABLE_KEY"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(auth_api, "discovery", lambda: DOC)
     monkeypatch.setattr(auth_api, "exchange_code", lambda endpoint, form: {"access_token": "at"})

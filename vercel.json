@@ -1,0 +1,13 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "regions": ["sin1"],
+  "functions": {
+    "app.py": {
+      "maxDuration": 300,
+      "excludeFiles": "{tests/**,backend/signals/tests/**,demo-cvs/**,submission/**,branding/**,docs/**,tasks/**,scripts/**,.tours/**,data/fixtures/**,**/__pycache__/**}"
+    }
+  },
+  "crons": [
+    { "path": "/api/cron/daily", "schedule": "30 22 * * *" }
+  ]
+}
